@@ -222,10 +222,11 @@ def compute_seed_points_pa_y(mask_image: sitk.Image, rv_points_mm: np.ndarray,
     """
     Pick the three Y endpoints:
       MPA end : skeleton endpoint closest to the right ventricle (pulmonary valve end)
-      arm 1   : endpoint farthest (geodesic) from the MPA end
-      arm 2   : farthest endpoint whose path diverges from arm 1 by >= MIN_BRANCH_MM
-                (this rejects short spurs on the same branch)
-    Left/right: the arm closer to the left lung centroid is the LPA.
+      LPA end : farthest (geodesic) endpoint that is closer to the left lung centroid
+      RPA end : farthest (geodesic) endpoint that is closer to the right lung centroid
+                (the two arms must diverge by >= MIN_BRANCH_MM)
+    Fallback if one side has no endpoint: the two farthest diverging endpoints,
+    labelled left/right by their relative lung score (sides_unambiguous = False).
     """
     graph     = _build_skeleton_graph(mask_image)
     endpoints = [n for n in graph.nodes if graph.degree(n) == 1]
@@ -254,45 +255,53 @@ def compute_seed_points_pa_y(mask_image: sitk.Image, rv_points_mm: np.ndarray,
     if len(cands) < 2:
         raise ValueError("Fewer than 2 skeleton endpoints reachable from the MPA end.")
 
-    # arm 1
-    u      = max(cands, key=lambda e: dist[e])
-    path_u = paths[u]
-
-    # arm 2
-    def arm_len_after_divergence(e):
-        k = _common_prefix_len(path_u, paths[e])
-        return dist[e] - dist[paths[e][k - 1]], dist[u] - dist[paths[e][k - 1]]
-
-    valid = []
-    for e in cands:
-        if e == u:
-            continue
-        len_e, len_u = arm_len_after_divergence(e)
-        if len_e >= MIN_BRANCH_MM and len_u >= MIN_BRANCH_MM:
-            valid.append(e)
-    if not valid:
-        raise ValueError(
-            f"No second branch found: every other endpoint diverges < {MIN_BRANCH_MM} mm "
-            "from the longest arm, so the skeleton looks like a tube, not a Y. "
-            "Check pa.nii.gz in Slicer."
-        )
-    v = max(valid, key=lambda e: dist[e])
-
-    k       = _common_prefix_len(paths[u], paths[v])
-    bif_vox = paths[u][k - 1]
-
-    # left / right by lung centroids (orientation-independent)
-    p_u = _voxels_to_physical(np.array([u]), mask_image)[0]
-    p_v = _voxels_to_physical(np.array([v]), mask_image)[0]
-
-    def left_score(p):          # > 0  =>  closer to the left lung
+    def left_score(p):          # > 0  =>  closer to the left lung (orientation-independent)
         return float(np.linalg.norm(p - lung_right_c) - np.linalg.norm(p - lung_left_c))
 
-    s_u, s_v = left_score(p_u), left_score(p_v)
-    if s_u >= s_v:
-        left_pt, right_pt, s_left, s_right = u, v, s_u, s_v
-    else:
-        left_pt, right_pt, s_left, s_right = v, u, s_v, s_u
+    def branch_lengths(a, b):
+        """Length of arm a and arm b past the point where their paths diverge."""
+        k   = _common_prefix_len(paths[a], paths[b])
+        d_k = dist[paths[a][k - 1]]
+        return dist[a] - d_k, dist[b] - d_k
+
+    cand_phys = _voxels_to_physical(np.array(cands), mask_image)
+    score     = {e: left_score(p) for e, p in zip(cands, cand_phys)}
+    left_c    = [e for e in cands if score[e] > 0]
+    right_c   = [e for e in cands if score[e] < 0]
+
+    # Preferred rule: LPA end = farthest endpoint on the LEFT side, RPA end = farthest
+    # endpoint on the RIGHT side. Picking the two farthest endpoints regardless of side
+    # can select two lobar branches of the same PA (seen in s0481 and s0703).
+    left_pt = right_pt = None
+    if left_c and right_c:
+        lp = max(left_c,  key=lambda e: dist[e])
+        rp = max(right_c, key=lambda e: dist[e])
+        len_l, len_r = branch_lengths(lp, rp)
+        if len_l >= MIN_BRANCH_MM and len_r >= MIN_BRANCH_MM:
+            left_pt, right_pt = lp, rp
+
+    if left_pt is None:
+        # Fallback (old rule): arm 1 = farthest endpoint, arm 2 = farthest endpoint that
+        # diverges from arm 1 by >= MIN_BRANCH_MM; left/right by the relative score.
+        print("  [WARN] Could not find one endpoint on each side of the chest; "
+              "falling back to the two farthest diverging endpoints.")
+        u = max(cands, key=lambda e: dist[e])
+        valid = [e for e in cands if e != u
+                 and min(branch_lengths(u, e)) >= MIN_BRANCH_MM]
+        if not valid:
+            raise ValueError(
+                f"No second branch found: every other endpoint diverges < {MIN_BRANCH_MM} mm "
+                "from the longest arm, so the skeleton looks like a tube, not a Y. "
+                "Check pa.nii.gz in Slicer."
+            )
+        v = max(valid, key=lambda e: dist[e])
+        left_pt, right_pt = (u, v) if score[u] >= score[v] else (v, u)
+
+    s_left, s_right = score[left_pt], score[right_pt]
+    k       = _common_prefix_len(paths[left_pt], paths[right_pt])
+    bif_vox = paths[left_pt][k - 1]
+    u       = left_pt                     # trunk path below is taken from this arm
+
     print(f"  Left-lung score  : LPA arm {s_left:+.1f} mm | RPA arm {s_right:+.1f} mm")
     side_ok = (s_left > 0) and (s_right < 0)
     if not side_ok:
