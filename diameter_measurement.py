@@ -1,7 +1,7 @@
 """
 diameter_measurement.py  (step 5, pulmonary artery version)
 ===========================================================
-Measures the lumen cross-section on every slice of the MPA, LPA and RPA stacks.
+Measures the vessel cross-section on every slice of the MPA, LPA and RPA stacks.
 
 Input  (from cross_sections.py, in the case output folder):
     slices_mask_<seg>.npz, labels_anatomy_<seg>.npz, centerline_pts_<seg>.npz
@@ -9,7 +9,8 @@ Input  (from cross_sections.py, in the case output folder):
 
 Output:
     pa_diameters.csv      one row per slice and segment
-    pipeline_mode.json    runtime and per-segment maximum diameters are appended
+    pipeline_mode.json    runtime, per-segment maximum and LANDMARK diameters, and the
+                          ascending aorta / PA:Ao ratio are appended
 
 Per slice: sub-pixel contour -> longest (Feret) diameter via the convex hull ->
 perpendicular diameter -> contour area and area-equivalent diameter.
@@ -30,6 +31,7 @@ from matplotlib.path import Path
 from scipy.ndimage import binary_dilation
 from scipy.spatial import ConvexHull
 from skimage.measure import find_contours, label as sk_label, regionprops
+import SimpleITK as sitk
 
 SEGMENTS = {                  # vessel name -> (file stem, region id used in labels_anatomy)
     "MPA": ("mpa", 1),
@@ -41,6 +43,19 @@ REGION_NAMES = {1: "Main Pulmonary Artery", 2: "Left Pulmonary Artery",
 
 MAX_AREA_PX    = 4000    # larger lumen area (px; ~71 mm equivalent diameter at 1 mm/px) = unreliable slice
 MAX_ELONGATION = 1.55    # longest diameter / area-equivalent diameter above this = unreliable slice
+
+# ── Landmark measurement (the value compared with clinical thresholds and readers) ──
+# Clinical PA thresholds refer to ONE position, not to the maximum over the whole vessel.
+# Landmark = median over a short window centred at a fixed arc distance from the
+# bifurcation (MPA: proximal to it, LPA/RPA: distal to it). Distances are to be agreed
+# with the clinical reader; the maximum over all slices is still reported separately.
+LANDMARK_MM = {"MPA": 15.0, "LPA": 15.0, "RPA": 15.0}
+LANDMARK_HALF_WINDOW_MM = 2.5
+LANDMARK_MIN_VALID_FRACTION = 0.6   # at least this share of the window slices must be valid
+
+# ── Ascending aorta (for the PA:Ao ratio) ──
+# Measured on the AXIAL slice through the MPA landmark point, as in clinical practice.
+AORTA_MIN_AREA_MM2 = 100.0          # ignore blobs smaller than this (~11 mm diameter)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -206,6 +221,89 @@ def measure_all_slices(mask_stack: np.ndarray, labels_stack: np.ndarray,
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# STEP 3b  -  Landmark diameter and ascending aorta (PA:Ao)
+# ══════════════════════════════════════════════════════════════════════════════
+def landmark_measurement(records: list[dict], dist_bif: np.ndarray, vessel: str) -> dict:
+    """Median diameters over LANDMARK_MM[vessel] +/- LANDMARK_HALF_WINDOW_MM from the bifurcation."""
+    target = LANDMARK_MM[vessel]
+    in_win = [r for r in records
+              if abs(dist_bif[r["slice_index"]] - target) <= LANDMARK_HALF_WINDOW_MM]
+    out = {"landmark_mm_from_bifurcation": target, "window_slices": len(in_win),
+           "valid_slices": 0, "longest_mm": None, "perpendicular_mm": None,
+           "equivalent_mm": None, "point_mm": None, "ok": False}
+    if not in_win:
+        out["note"] = "landmark outside the measured (trimmed) range"
+        return out
+    valid = [r for r in in_win if not np.isnan(r["diameter_mm"])]
+    out["valid_slices"] = len(valid)
+    if len(valid) < LANDMARK_MIN_VALID_FRACTION * len(in_win) or not valid:
+        out["note"] = "too few valid slices in the landmark window"
+        return out
+    centre = min(in_win, key=lambda r: abs(dist_bif[r["slice_index"]] - target))
+    out.update(
+        longest_mm=round(float(np.median([r["diameter_mm"] for r in valid])), 2),
+        perpendicular_mm=round(float(np.median([r["perp_mm"] for r in valid])), 2),
+        equivalent_mm=round(float(np.median([r["eq_diameter_mm"] for r in valid])), 2),
+        centre_slice_index=int(centre["slice_index"]), ok=True)
+    return out
+
+
+def _min_width_mm(points_xy: np.ndarray) -> float:
+    """Smallest caliper width (minimum Feret diameter) of a 2-D point set."""
+    try:
+        hull = points_xy[ConvexHull(points_xy).vertices]
+    except Exception:
+        return float("nan")
+    best = np.inf
+    for i in range(len(hull)):
+        e = hull[(i + 1) % len(hull)] - hull[i]
+        n = np.linalg.norm(e)
+        if n == 0:
+            continue
+        normal = np.array([-e[1], e[0]]) / n
+        proj = hull @ normal
+        best = min(best, proj.max() - proj.min())
+    return float(best)
+
+
+def ascending_aorta_at(point_mm, aorta_path: str) -> dict:
+    """Ascending aorta on the axial slice through point_mm: the most anterior aortic blob."""
+    out = {"ok": False}
+    if point_mm is None or not os.path.isfile(aorta_path):
+        out["note"] = "no landmark point or no aorta mask"
+        return out
+    img = sitk.ReadImage(aorta_path)
+    arr = sitk.GetArrayViewFromImage(img) > 0                      # (Z, Y, X)
+    idx = img.TransformPhysicalPointToContinuousIndex([float(c) for c in point_mm])
+    k   = int(round(idx[2]))
+    if not 0 <= k < arr.shape[0]:
+        out["note"] = "landmark slice outside the aorta mask"
+        return out
+    sx, sy, _ = img.GetSpacing()
+    lab = sk_label(arr[k], connectivity=2)
+    blobs = []
+    for r in regionprops(lab):
+        area = r.area * sx * sy
+        if area < AORTA_MIN_AREA_MM2:
+            continue
+        cy, cx = r.centroid
+        y_phys = img.TransformContinuousIndexToPhysicalPoint((cx, cy, k))[1]   # LPS: small y = anterior
+        blobs.append((y_phys, area, r))
+    if not blobs:
+        out["note"] = "no aortic cross-section on this axial slice"
+        return out
+    y_phys, area, r = min(blobs, key=lambda b: b[0])                # most anterior = ascending
+    pts_xy = r.coords[:, ::-1].astype(float) * np.array([sx, sy])
+    out.update(ok=True, axial_slice=k, n_aortic_blobs=len(blobs),
+               area_mm2=round(area, 1),
+               equivalent_mm=round(2.0 * np.sqrt(area / np.pi), 2),
+               min_width_mm=round(_min_width_mm(pts_xy), 2))
+    if len(blobs) < 2:
+        out["note"] = "only one aortic blob on this slice: check it is the ascending aorta"
+    return out
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # STEP 4  -  CSV export
 # ══════════════════════════════════════════════════════════════════════════════
 def export_csv(records: list[dict], output_path: str,
@@ -282,6 +380,8 @@ def measure_diameters(output_dir: str = None, spacing_mm: float = 1.0) -> pd.Dat
         print(f"\n  [{vessel}]")
         mask, labels, pts = load_stacks(output_dir, stem)
         recs = measure_all_slices(mask, labels, spacing_mm)
+        dist_path = os.path.join(output_dir, f"centerline_dist_{stem}.npz")
+        dist_bif  = np.load(dist_path)["data"] if os.path.isfile(dist_path) else None
         for r in recs:
             r["vessel"] = vessel
         all_records += recs
@@ -296,6 +396,28 @@ def measure_diameters(output_dir: str = None, spacing_mm: float = 1.0) -> pd.Dat
         else:
             summary[vessel] = {"max_diameter_mm": None, "max_slice_index": None,
                                "valid_slices": 0, "total_slices": len(recs)}
+        if dist_bif is not None:
+            lm = landmark_measurement(recs, dist_bif, vessel)
+            if lm["ok"]:
+                lm["point_mm"] = [round(float(c), 2) for c in pts[lm["centre_slice_index"]]]
+            summary[vessel]["landmark"] = lm
+            print(f"  Landmark ({lm['landmark_mm_from_bifurcation']:g} mm from bifurcation): "
+                  + (f"longest {lm['longest_mm']} mm, equivalent {lm['equivalent_mm']} mm"
+                     if lm["ok"] else f"not measured ({lm.get('note')})"))
+        else:
+            print("  [WARN] centerline_dist file missing: re-run cross_sections.py for landmarks.")
+
+    # PA:Ao on the axial slice through the MPA landmark
+    mpa_lm = summary.get("MPA", {}).get("landmark", {})
+    ao = ascending_aorta_at(mpa_lm.get("point_mm"),
+                            os.path.join(output_dir, "resampled_aorta.nii.gz"))
+    if ao["ok"] and mpa_lm.get("ok"):
+        ao["pa_ao_ratio"] = round(mpa_lm["equivalent_mm"] / ao["equivalent_mm"], 3)
+        print(f"\n  Ascending aorta: equivalent {ao['equivalent_mm']} mm, "
+              f"min width {ao['min_width_mm']} mm | PA:Ao = {ao['pa_ao_ratio']}")
+    else:
+        print(f"\n  [WARN] PA:Ao not computed: {ao.get('note', 'MPA landmark missing')}")
+    summary["ascending_aorta"] = ao
 
     df = export_csv(all_records, os.path.join(output_dir, "pa_diameters.csv"), pts_by_vessel)
 
@@ -303,6 +425,8 @@ def measure_diameters(output_dir: str = None, spacing_mm: float = 1.0) -> pd.Dat
     print("Summary (longest diameter)")
     print("-" * 60)
     for vessel, s in summary.items():
+        if vessel == "ascending_aorta":
+            continue
         print(f"  {vessel}: max = {s['max_diameter_mm']} mm "
               f"(slice {s['max_slice_index']}), valid {s['valid_slices']}/{s['total_slices']}")
     print(f"  CSV rows : {len(df)}")

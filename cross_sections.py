@@ -288,6 +288,13 @@ def process_segment(name: str, vtp_path: str, ct_pack: tuple, part_img: sitk.Ima
                         data=np.full(v1 - v0 + 1, label, dtype=int))
     np.savez_compressed(os.path.join(output_dir, f"centerline_pts_{name}.npz"), data=pts[sl])
 
+    # Arc-length distance of every slice from the bifurcation (mm). The MPA centerline runs
+    # valve -> bifurcation, the LPA/RPA centerlines run bifurcation -> distal.
+    arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
+    dist_bif = (arc[-1] - arc) if name == "mpa" else arc
+    np.savez_compressed(os.path.join(output_dir, f"centerline_dist_{name}.npz"),
+                        data=dist_bif[sl])
+
     return {
         "n_raw_slices":  int(n_raw),
         "centerline_step_mm": round(step_mm, 3),
