@@ -51,8 +51,8 @@ SKIP_MM = {
     "rpa": (5.0, 0.0),
 }
 
-SLICE_SIZE = 80
-SPACING_MM = 1.0
+SLICE_SIZE = 160              # 160 px x 0.5 mm = 80 mm field of view (unchanged)
+SPACING_MM = 0.5              # finer in-plane grid: less quantisation of the contour
 
 STABILITY_WINDOW_MM = 5.0     # a run this long must be "valid" to mark the trim boundary
 AREA_LO_FRACTION    = 0.60    # slice area vs. median of the middle third
@@ -267,7 +267,9 @@ def process_segment(name: str, vtp_path: str, ct_pack: tuple, part_img: sitk.Ima
         grid = build_perpendicular_grid(pts[i], tangents[i], SLICE_SIZE, SPACING_MM)
         ct_slices[i]   = _sample_prepped(ct_arr, ct_orig, ct_sp, ct_idir, grid,
                                          order=1, cval=-1024.0)
-        mask_slices[i] = _sample_prepped(m_arr, m_orig, m_sp, m_idir, grid, order=0)
+        # Linear interpolation of the binary mask, contoured later at 0.5: the boundary falls
+        # between voxels instead of on voxel edges (nearest-neighbour gave ~1 mm diameter steps).
+        mask_slices[i] = _sample_prepped(m_arr, m_orig, m_sp, m_idir, grid, order=1)
         if (i + 1) % 100 == 0:
             sys.stdout.write(f"\r    Processed: {i + 1} / {n_raw}")
             sys.stdout.flush()

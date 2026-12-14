@@ -41,7 +41,7 @@ SEGMENTS = {                  # vessel name -> (file stem, region id used in lab
 REGION_NAMES = {1: "Main Pulmonary Artery", 2: "Left Pulmonary Artery",
                 3: "Right Pulmonary Artery"}
 
-MAX_AREA_PX    = 4000    # larger lumen area (px; ~71 mm equivalent diameter at 1 mm/px) = unreliable slice
+MAX_AREA_MM2   = 4000.0  # larger cross-section (~71 mm equivalent diameter) = unreliable slice
 MAX_ELONGATION = 1.55    # longest diameter / area-equivalent diameter above this = unreliable slice
 
 # ── Landmark measurement (the value compared with clinical thresholds and readers) ──
@@ -83,8 +83,8 @@ def _polygon_area(points_rc: np.ndarray) -> float:
     return 0.5 * abs(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1)))
 
 
-def extract_pa_contour(mask_slice: np.ndarray) -> Optional[np.ndarray]:
-    """Contour (N, 2) in (x, y) pixel coordinates of the lumen at the slice centre."""
+def extract_pa_contour(mask_slice: np.ndarray, max_area_px: float = np.inf) -> Optional[np.ndarray]:
+    """Contour (N, 2) in (x, y) pixel coordinates of the vessel at the slice centre."""
     binary = (mask_slice > 0.5).astype(np.uint8)
     if binary.sum() == 0:
         return None
@@ -101,7 +101,7 @@ def extract_pa_contour(mask_slice: np.ndarray) -> Optional[np.ndarray]:
     if center_label != 0:
         target_label = center_label
     else:   # centerline point just outside the lumen: take the biggest plausible blob
-        candidates = [r for r in regions if r.area <= MAX_AREA_PX]
+        candidates = [r for r in regions if r.area <= max_area_px]
         if not candidates:
             return None
         target_label = max(candidates, key=lambda r: r.area).label
@@ -110,7 +110,8 @@ def extract_pa_contour(mask_slice: np.ndarray) -> Optional[np.ndarray]:
     keep      = binary_dilation(component, structure=np.ones((3, 3)), iterations=1)
     cleaned   = np.where(keep, mask_slice, 0.0).astype(np.float64)
 
-    raw = find_contours(cleaned, level=0.5)
+    # pad with zeros so a vessel touching the slice border still gives a CLOSED contour
+    raw = [c - 1.0 for c in find_contours(np.pad(cleaned, 1), level=0.5)]
     if not raw:
         return None
     containing = [c for c in raw if Path(c).contains_point(center_rc)]
@@ -181,18 +182,19 @@ def _empty_record(i, region_id, region_name) -> dict:
 def measure_all_slices(mask_stack: np.ndarray, labels_stack: np.ndarray,
                        spacing_mm: float = 1.0) -> list[dict]:
     records = []
+    max_area_px = MAX_AREA_MM2 / spacing_mm ** 2
     for i in range(mask_stack.shape[0]):
         region_id   = int(labels_stack[i])
         region_name = REGION_NAMES.get(region_id, "Unknown")
 
-        contour = extract_pa_contour(mask_stack[i])
+        contour = extract_pa_contour(mask_stack[i], max_area_px)
         if contour is None:
             records.append(_empty_record(i, region_id, region_name))
             continue
 
         d       = compute_major_diameter_px(contour)
         area_px = _contour_area(contour)
-        if _elongation_ratio(d["major_px"], area_px) > MAX_ELONGATION or area_px > MAX_AREA_PX:
+        if _elongation_ratio(d["major_px"], area_px) > MAX_ELONGATION or area_px > max_area_px:
             records.append(_empty_record(i, region_id, region_name))
             continue
 
