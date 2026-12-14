@@ -14,6 +14,8 @@ Report pages
   4. Centerline Extraction  — MPA / LPA / RPA tubes over the semi-transparent partitioned PA surface
   5. Cross-Section Panels   — maximum-diameter slice for each of MPA, LPA, RPA
   6. Diameter Measurement   — profile plot + per-segment summary table
+  7. Landmark Diameters     — landmark cross-sections, ascending aorta, PA:Ao, contrast class,
+                              comparison with published reference values (no diagnosis)
 
 Dependencies: matplotlib, numpy, pandas, SimpleITK, vtk, scikit-image
 """
@@ -1056,6 +1058,224 @@ def _make_diameter_page(pdf: PdfPages, df: pd.DataFrame) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Page 7 — Landmark measurements, ascending aorta and PA:Ao ratio
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Published CT reference values (shown for orientation only; the pipeline gives no diagnosis)
+REF_MPA_MM = 29.0
+REF_PA_AO  = 1.0
+
+
+def _num(v):
+    try:
+        v = float(v)
+        return None if math.isnan(v) else v
+    except (TypeError, ValueError):
+        return None
+
+
+_LBL_BOX = dict(facecolor="black", alpha=0.6, edgecolor="none", pad=1.5)
+
+
+def _landmark_panel(fig, rect, vessel, color, lm, stacks, df_num):
+    """Cross-section at the centre of the landmark window, with the lines measured on it."""
+    ax = fig.add_axes(rect, facecolor="black")
+    ax.set_title(f"{vessel} landmark\n{lm.get('landmark_mm_from_bifurcation', 15):g} mm "
+                 f"{'proximal' if vessel == 'MPA' else 'distal'} to the bifurcation",
+                 color=color, fontsize=7.5, fontweight="bold", pad=3)
+    ax.axis("off")
+    k = lm.get("centre_slice_index")
+    if vessel not in stacks or k is None:
+        ax.text(0.5, 0.5, "No landmark slice", ha="center", va="center",
+                color=MUTED_COL, transform=ax.transAxes, bbox=_LBL_BOX)
+        return
+    ct_, mask_ = stacks[vessel]
+    k = int(min(max(k, 0), len(ct_) - 1))
+    ax.imshow(_ct_window(ct_[k]), cmap="gray", aspect="equal", origin="upper")
+    if _HAS_SKIMAGE:
+        for c in find_contours((mask_[k] > 0.5).astype(float), 0.5):
+            ax.plot(c[:, 1], c[:, 0], color="#00e5ff", linewidth=0.9, zorder=3)
+    row = df_num[(df_num["Vessel"] == vessel) & (df_num["Slice_Index"] == k)]
+    ep = _endpoints_from_row(row.iloc[0]) if not row.empty else None
+    if ep is not None:
+        (r1, c1), (r2, c2), p1, p2 = ep
+        ax.plot([c1, c2], [r1, r2], color=MAX_DIAM_COLOR, linewidth=1.3, zorder=4)
+        ax.plot([p1[1], p2[1]], [p1[0], p2[0]], color=PERP_DIAM_COLOR, linewidth=1.3, zorder=4)
+    if lm.get("ok"):
+        ax.text(0.03, 0.97, f"Eq. Ø {lm['equivalent_mm']:.1f} mm", ha="left", va="top",
+                color="#ffffff", fontsize=7.5, fontweight="bold", transform=ax.transAxes, bbox=_LBL_BOX)
+        ax.text(0.03, 0.89, f"Longest {lm['longest_mm']:.1f} mm", ha="left", va="top",
+                color=MAX_DIAM_COLOR, fontsize=7, transform=ax.transAxes, bbox=_LBL_BOX)
+        ax.text(0.03, 0.82, f"Perp. {lm['perpendicular_mm']:.1f} mm", ha="left", va="top",
+                color=PERP_DIAM_COLOR, fontsize=7, transform=ax.transAxes, bbox=_LBL_BOX)
+        ax.text(0.03, 0.04, "median over the 5 mm window", ha="left", va="bottom",
+                color="#bbbbbb", fontsize=6, transform=ax.transAxes, bbox=_LBL_BOX)
+    else:
+        ax.text(0.5, 0.06, "NOT REPORTED", ha="center", va="bottom", color="#ff5555",
+                fontsize=9, fontweight="bold", transform=ax.transAxes, bbox=_LBL_BOX)
+
+
+def _aorta_panel(fig, rect, script_dir, ao, mpa_lm):
+    """Axial CT through the MPA landmark with the PA and aorta outlines (radiological view)."""
+    ax = fig.add_axes(rect, facecolor="black")
+    ax.axis("off")
+    k = ao.get("axial_slice")
+    ct_path = os.path.join(script_dir, "resampled_ct.nii.gz")
+    if k is None or not os.path.isfile(ct_path):
+        ax.set_title("Axial slice through the MPA landmark", color=TEXT_COL, fontsize=7.5, pad=2)
+        ax.text(0.5, 0.5, ao.get("note", "Aorta not measured"), ha="center", va="center",
+                color=MUTED_COL, fontsize=8, wrap=True, transform=ax.transAxes)
+        return
+    img = sitk.ReadImage(ct_path)
+    ct  = sitk.GetArrayFromImage(img)[int(k)]
+    def _slice(name):
+        f = os.path.join(script_dir, name)
+        return sitk.GetArrayFromImage(sitk.ReadImage(f))[int(k)] > 0 if os.path.isfile(f) else None
+    pa, aorta = _slice("pa.nii.gz"), _slice("resampled_aorta.nii.gz")
+
+    # radiological display: patient's right on the image left, anterior on top
+    d = np.array(img.GetDirection()).reshape(3, 3)
+    fx, fy = d[0, 0] < 0, d[1, 1] < 0
+    def _flip(a):
+        if a is None:
+            return None
+        return a[::-1 if fy else 1, ::-1 if fx else 1]
+    def _to_disp(pt):
+        i, j, _ = img.TransformPhysicalPointToContinuousIndex([float(c) for c in pt])
+        ny, nx = ct.shape
+        return (nx - 1 - i if fx else i), (ny - 1 - j if fy else j)
+
+    ax.imshow(_ct_window(_flip(ct)), cmap="gray", aspect="equal", origin="upper")
+    if _HAS_SKIMAGE:
+        for m, col in ((_flip(pa), "#e8194b"), (_flip(aorta), "#f0a500")):
+            if m is not None and m.any():
+                for c in find_contours(m.astype(float), 0.5):
+                    ax.plot(c[:, 1], c[:, 0], color=col, linewidth=0.9)
+    pts = []
+    if mpa_lm.get("point_mm"):
+        x, y = _to_disp(mpa_lm["point_mm"]); pts.append((x, y))
+        ax.plot(x, y, "+", color="#00e5ff", markersize=9, mew=1.6)
+    if ao.get("centroid_mm"):
+        x, y = _to_disp(ao["centroid_mm"]); pts.append((x, y))
+        ax.text(x, y, "Ao", color="#f0a500", fontsize=8, fontweight="bold",
+                ha="center", va="center")
+    if pts:                                      # zoom on the two vessels
+        cx, cy = np.mean(pts, axis=0)
+        half = 60.0 / img.GetSpacing()[0]
+        ax.set_xlim(cx - half, cx + half); ax.set_ylim(cy + half, cy - half)
+    ax.set_title(f"Ascending aorta\naxial slice {k} through the MPA landmark (+)",
+                 color=TEXT_COL, fontsize=7.5, fontweight="bold", pad=3)
+    ax.text(0.02, 0.02, "R", color="#ffffff", fontsize=8, transform=ax.transAxes)
+    ax.text(0.92, 0.02, "L", color="#ffffff", fontsize=8, transform=ax.transAxes)
+
+
+def _make_landmark_page(pdf: PdfPages, script_dir: str, mode_data: dict,
+                        df: pd.DataFrame) -> None:
+    fig = _dark_fig(11, 8.5)
+    _page_header(fig, "Step 5 · Landmark Diameters and PA:Ao Ratio  (values compared with references)")
+    summ = mode_data.get("diameter_summary", {})
+    if not summ or df.empty:
+        fig.text(0.5, 0.5, "No landmark data in pipeline_mode.json (re-run diameter_measurement.py)",
+                 ha="center", color="red", fontsize=12)
+        pdf.savefig(fig, bbox_inches="tight"); plt.close(fig); return
+
+    df_num = df.copy()
+    df_num["Slice_Index"] = pd.to_numeric(df_num["Slice_Index"], errors="coerce")
+    stacks = {}
+    for vessel, stem in _VESSELS:
+        ct_   = _load_npz(script_dir, f"slices_ct_{stem}.npz")
+        mask_ = _load_npz(script_dir, f"slices_mask_{stem}.npz")
+        if ct_ is not None and mask_ is not None:
+            stacks[vessel] = (ct_, mask_)
+
+    # ── top row: the three landmark cross-sections ──────────────────────────
+    p_w, p_h, p_y = 0.215, 0.36, 0.53
+    for idx, (vessel, _) in enumerate(_VESSELS):
+        lm = summ.get(vessel, {}).get("landmark", {})
+        _landmark_panel(fig, [0.03 + idx * 0.235, p_y, p_w, p_h], vessel,
+                        REGION_COLORS[idx], lm, stacks, df_num)
+    ao     = summ.get("ascending_aorta", {})
+    mpa_lm = summ.get("MPA", {}).get("landmark", {})
+    _aorta_panel(fig, [0.735, p_y, 0.235, p_h], script_dir, ao, mpa_lm)
+
+    # ── table ────────────────────────────────────────────────────────────────
+    ax_t = fig.add_axes([0.04, 0.04, 0.92, 0.44]); ax_t.axis("off")
+    f = lambda v, nd=1: "—" if _num(v) is None else f"{float(v):.{nd}f}"
+    cols  = ["Segment", "Eq. Ø (mm)", "Longest (mm)", "Perp. (mm)",
+             "Valid / window", "Segment max (mm)", "Note"]
+    col_x = [0.0, 0.11, 0.21, 0.31, 0.40, 0.50, 0.62]
+    y = 0.97
+    for cx, c in zip(col_x, cols):
+        ax_t.text(cx, y, c, fontsize=7.5, fontweight="bold", color=TEXT_COL, va="top",
+                  transform=ax_t.transAxes)
+    y -= 0.075
+    for idx, (vessel, _) in enumerate(_VESSELS):
+        seg = summ.get(vessel, {}); lm = seg.get("landmark", {}); ok = lm.get("ok")
+        note = lm.get("note", "") if not ok else ("; ".join(seg.get("flags", [])) or "")
+        vals = [vessel,
+                f(lm.get("equivalent_mm")) if ok else "—",
+                f(lm.get("longest_mm")) if ok else "—",
+                f(lm.get("perpendicular_mm")) if ok else "—",
+                f"{lm.get('valid_slices', '—')} / {lm.get('window_slices', '—')}",
+                f(seg.get("max_diameter_mm")),
+                textwrap.fill(textwrap.shorten(note, 130, placeholder="…"), 62) if note else ("not reported" if not ok else "")]
+        for j, (cx, v) in enumerate(zip(col_x, vals)):
+            ax_t.text(cx, y, v, va="top", transform=ax_t.transAxes,
+                      fontsize=6.5 if j == 6 else 7.5,
+                      color=REGION_COLORS[idx] if j == 0 else ("#c0392b" if j == 6 else TEXT_COL),
+                      fontweight="bold" if j in (0, 1) else "normal")
+        y -= 0.07
+
+    con = summ.get("contrast", {})
+    pa_ao = ao.get("pa_ao_ratio") if ao.get("ok") else None
+    mpa_eq = mpa_lm.get("equivalent_mm") if mpa_lm.get("ok") else None
+    def _vs(v, ref, inclusive):
+        if _num(v) is None:
+            return "not available"
+        above = float(v) >= ref if inclusive else float(v) > ref
+        return ("at or above" if inclusive else "above") + " the reference value" if above \
+            else "below the reference value"
+    lines = [
+        ("Ascending aorta (eq. Ø, axial)", f"{f(ao.get('equivalent_mm'))} mm" if ao.get("ok")
+            else f"not measured ({ao.get('note', '')})"),
+        ("PA:Ao ratio (MPA eq. Ø / aorta eq. Ø)", f(pa_ao, 2)),
+        ("Contrast class (PA core HU)", f"{con.get('class', '—')}  ({f(con.get('pa_core_hu'), 0)} HU)"),
+        (f"MPA eq. Ø vs. reference ≥ {REF_MPA_MM:g} mm", _vs(mpa_eq, REF_MPA_MM, True)),
+        (f"PA:Ao vs. reference > {REF_PA_AO:g}", _vs(pa_ao, REF_PA_AO, False)),
+    ]
+    y -= 0.03
+    for lab, val in lines:
+        ax_t.text(0.0, y, lab, fontsize=7.5, color=MUTED_COL, va="top", transform=ax_t.transAxes)
+        ax_t.text(0.31, y, val, fontsize=7.5, color=TEXT_COL, fontweight="bold", va="top",
+                  transform=ax_t.transAxes)
+        y -= 0.065
+
+    notes = ("Landmark = median over a 5 mm window centred 15 mm from the bifurcation along the "
+             "centerline; the image shows the centre slice and the lines measured on it. The "
+             "equivalent diameter is the primary measure. A landmark is not reported if fewer than "
+             "60% of the window slices are valid, trimming failed, or the branch is flagged. "
+             "Reference values are published CT thresholds (MPA ≥ 29 mm, PA:Ao > 1) and are shown "
+             "for orientation only: this report gives no diagnosis, and the values have not been "
+             "validated against human readers. In contrast scans the mask follows the lumen; in "
+             "non-contrast scans it follows the outer wall (about 3 mm larger).")
+    ax_t.text(0.0, max(y - 0.01, 0.0), textwrap.fill(notes, 175), fontsize=6.5, color=MUTED_COL,
+              va="top", transform=ax_t.transAxes)
+
+    ax_leg = fig.add_axes([0.10, 0.475, 0.80, 0.03]); ax_leg.axis("off")
+    leg = ax_leg.legend(handles=[
+        mpatches.Patch(color="#00e5ff", label="Vessel contour"),
+        mpatches.Patch(color=MAX_DIAM_COLOR, label="Longest diameter"),
+        mpatches.Patch(color=PERP_DIAM_COLOR, label="Perpendicular diameter"),
+        mpatches.Patch(color="#e8194b", label="PA mask (axial)"),
+        mpatches.Patch(color="#f0a500", label="Aorta mask (axial)")],
+        loc="center", ncol=5, frameon=False, fontsize=7)
+    plt.setp(leg.get_texts(), color=TEXT_COL)
+
+    pdf.savefig(fig, bbox_inches="tight")
+    plt.close(fig)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Main entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1084,23 +1304,26 @@ def generate_report(script_dir: str = None, case_id: str = None) -> str:
     print(f"[REPORT] CSV rows : {len(df)}")
 
     with PdfPages(report_path) as pdf:
-        print("[REPORT]  1/6  Title & overview")
+        print("[REPORT]  1/7  Title & overview")
         _make_title_page(pdf, case_id, mode_data, script_dir)
 
-        print("[REPORT]  2/6  CT & Mask Resampling")
+        print("[REPORT]  2/7  CT & Mask Resampling")
         _make_resampling_page(pdf, script_dir)
 
-        print("[REPORT]  3/6  PA Mask Extraction  (3-D render)")
+        print("[REPORT]  3/7  PA Mask Extraction  (3-D render)")
         _make_extractor_page(pdf, script_dir, mode_data)
 
-        print("[REPORT]  4/6  Centerline Extraction  (3-D render)")
+        print("[REPORT]  4/7  Centerline Extraction  (3-D render)")
         _make_centerline_page(pdf, script_dir, mode_data)
 
-        print("[REPORT]  5/6  Cross-Section Panels")
+        print("[REPORT]  5/7  Cross-Section Panels")
         _make_crosssections_page(pdf, script_dir, df)
 
-        print("[REPORT]  6/6  Diameter Profile & Summary Table")
+        print("[REPORT]  6/7  Diameter Profile & Summary Table")
         _make_diameter_page(pdf, df)
+
+        print("[REPORT]  7/7  Landmark Diameters & PA:Ao")
+        _make_landmark_page(pdf, script_dir, mode_data, df)
 
     print(f"[REPORT] Saved → {report_path}")
     return report_path

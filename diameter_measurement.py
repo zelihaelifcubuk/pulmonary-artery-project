@@ -356,7 +356,10 @@ def ascending_aorta_at(point_mm, aorta_path: str) -> dict:
         return out
     y_phys, area, r = min(blobs, key=lambda b: b[0])                # most anterior = ascending
     pts_xy = r.coords[:, ::-1].astype(float) * np.array([sx, sy])
+    cy, cx = r.centroid
+    centroid = img.TransformContinuousIndexToPhysicalPoint((cx, cy, k))    # for the report figure
     out.update(ok=True, axial_slice=k, n_aortic_blobs=len(blobs),
+               centroid_mm=[round(float(c), 2) for c in centroid],
                area_mm2=round(area, 1),
                equivalent_mm=round(2.0 * np.sqrt(area / np.pi), 2),
                min_width_mm=round(_min_width_mm(pts_xy), 2))
