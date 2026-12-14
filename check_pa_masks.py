@@ -9,7 +9,9 @@ pulmonary_artery mask and reports one status per case. It never stops on a bad f
     python check_pa_masks.py s0058    # one case
 
 Output: a table on screen and pa_mask_check.csv next to this script.
-Statuses: OK, EMPTY, TINY, GEOMETRY, LOST, MISSING, CT_ERROR, PA_ERROR
+Statuses: OK, NO_FOV, EMPTY, TINY, GEOMETRY, LOST, MISSING, CT_ERROR, PA_ERROR
+NO_FOV = the carina is not inside the scan, so the PA bifurcation cannot be measured
+(an inclusion criterion, checked before the PA mask; not a segmentation failure).
 Run it from the folder that contains dataset/.
 """
 import csv
@@ -23,6 +25,34 @@ HERE        = os.path.dirname(os.path.abspath(__file__))
 DATASET_DIR = os.path.join(HERE, "dataset")
 PA_REL      = os.path.join("heartchambers_highres", "pulmonary_artery.nii.gz")
 MIN_PA_ML   = 10.0      # smaller than this = TINY (good cases here are about 40-80 mL)
+
+# Field-of-view rule: the PA bifurcation lies at about the level of the carina, so the
+# carina (lower end of the trachea) must be inside the scan. Scans that start below the
+# carina (abdomen/pelvis) cannot contain the PA bifurcation and are excluded as NO_FOV.
+TRACHEA_REL      = os.path.join("segmentations", "trachea.nii.gz")
+MIN_TRACHEA_ML   = 2.0   # less trachea than this = carina not in the scan
+MIN_BELOW_CARINA = 30.0  # mm of scan required below the carina (MPA + bifurcation)
+
+
+def check_fov(case_dir):
+    """Return (ok, note). ok=None if the trachea mask is missing (rule not applied)."""
+    path = os.path.join(case_dir, TRACHEA_REL)
+    if not os.path.isfile(path):
+        return None, "trachea mask missing: field-of-view rule not applied"
+    img = sitk.ReadImage(path)
+    arr = sitk.GetArrayFromImage(img) > 0                     # (Z, Y, X)
+    ml  = arr.sum() * float(np.prod(img.GetSpacing())) / 1000.0
+    if ml < MIN_TRACHEA_ML:
+        return False, f"trachea {ml:.1f} mL: scan starts below the carina"
+
+    # superior-inferior position (physical) of every slice: LPS -> larger z = superior
+    nz  = arr.shape[0]
+    z_mm = np.array([img.TransformIndexToPhysicalPoint((0, 0, k))[2] for k in range(nz)])
+    z_tr = z_mm[np.where(arr.any(axis=(1, 2)))[0]]
+    below = float(z_tr.min() - z_mm.min())                   # scan length below the carina
+    if below < MIN_BELOW_CARINA:
+        return False, f"only {below:.0f} mm of scan below the carina (< {MIN_BELOW_CARINA:g} mm)"
+    return True, f"trachea {ml:.1f} mL, {below:.0f} mm below carina"
 
 
 def _info(path):
@@ -81,6 +111,11 @@ def check_case(case):
         pa      = sitk.ReadImage(pa_path)
     except Exception as e:
         row.update(status="PA_ERROR", note=f"PA unreadable: {_short(e)}")
+        return row
+
+    fov_ok, fov_note = check_fov(os.path.join(DATASET_DIR, case))
+    if fov_ok is False:
+        row.update(status="NO_FOV", note=fov_note)
         return row
 
     n_orig = int(np.count_nonzero(sitk.GetArrayFromImage(pa)))
