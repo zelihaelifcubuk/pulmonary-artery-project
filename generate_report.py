@@ -425,6 +425,20 @@ def _ct_window(arr: np.ndarray, wl: float = 40, ww: float = 400) -> np.ndarray:
     return np.clip((arr.astype(float) - lo) / (hi - lo), 0.0, 1.0)
 
 
+def _endpoints_from_row(row):
+    """(row, col) end points of the longest (A-B) and perpendicular (C-D) diameters written by
+    diameter_measurement.py; None if the CSV has no end-point columns."""
+    try:
+        v = {k: float(row[k]) for k in ("A_x_px", "A_y_px", "B_x_px", "B_y_px",
+                                         "C_x_px", "C_y_px", "D_x_px", "D_y_px")}
+    except (KeyError, TypeError, ValueError):
+        return None
+    if any(np.isnan(x) for x in v.values()):
+        return None
+    return ((v["A_y_px"], v["A_x_px"]), (v["B_y_px"], v["B_x_px"]),
+            (v["C_y_px"], v["C_x_px"]), (v["D_y_px"], v["D_x_px"]))
+
+
 def _compute_diameter_endpoints(mask_sl: np.ndarray):
     
     if not _HAS_SKIMAGE:
@@ -874,7 +888,9 @@ def _make_crosssections_page(pdf: PdfPages, script_dir: str,
             for c in find_contours((mask_sl > 0.5).astype(float), 0.5):
                 ax.plot(c[:, 1], c[:, 0], color="#00e5ff", linewidth=0.9, zorder=3)
 
-            ep = _compute_diameter_endpoints(mask_sl)
+            ep = _endpoints_from_row(best)        # the points step 5 actually measured
+            if ep is None:                         # older CSV without end-point columns
+                ep = _compute_diameter_endpoints(mask_sl)
             if ep is not None:
                 (r1, c1), (r2, c2), perp_ep1, perp_ep2 = ep
                 ax.plot([c1, c2], [r1, r2], color=MAX_DIAM_COLOR, linewidth=1.5, zorder=4)
@@ -961,9 +977,7 @@ def _make_diameter_page(pdf: PdfPages, df: pd.DataFrame) -> None:
                          edgecolors="white", linewidths=0.5)
             ax_p.text(bx, by + 0.4, f"{by:.1f}",
                       color=col, fontsize=6.5, ha="center", va="bottom", zorder=6)
-            _perp_numeric = pd.to_numeric(rdf["Perpendicular_Diameter_mm"], errors="coerce")
-            _perp_valid   = _perp_numeric.dropna()
-            best_perp     = rdf.loc[_perp_valid.idxmax()] if not _perp_valid.empty else best
+            best_perp     = best      # perpendicular diameter on the SAME slice as the maximum
             region_meta.append({"region": region, "vessel": vessel,
                                 "best": best, "best_perp": best_perp, "color": col})
             boundaries.append((x_offset, x_offset + int(vdf["Slice_Index"].max()), vessel))

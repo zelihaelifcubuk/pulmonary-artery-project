@@ -42,7 +42,8 @@ REGION_NAMES = {1: "Main Pulmonary Artery", 2: "Left Pulmonary Artery",
                 3: "Right Pulmonary Artery"}
 
 MAX_AREA_MM2   = 4000.0  # larger cross-section (~71 mm equivalent diameter) = unreliable slice
-MAX_ELONGATION = 1.55    # longest diameter / area-equivalent diameter above this = unreliable slice
+MAX_ELONGATION = 1.55    # longest (Feret) / area-equivalent diameter above this = unreliable slice
+                         # (cross_sections.py trims the ends with a moment-based ratio <= 1.40)
 
 # ── Landmark measurement (the value compared with clinical thresholds and readers) ──
 # Clinical PA thresholds refer to ONE position, not to the maximum over the whole vessel.
@@ -100,7 +101,7 @@ def extract_pa_contour(mask_slice: np.ndarray, max_area_px: float = np.inf) -> O
 
     if center_label != 0:
         target_label = center_label
-    else:   # centerline point just outside the lumen: take the biggest plausible blob
+    else:   # centerline point just outside the vessel: take the biggest plausible blob
         candidates = [r for r in regions if r.area <= max_area_px]
         if not candidates:
             return None
@@ -335,6 +336,11 @@ def export_csv(records: list[dict], output_path: str,
             "Perp_World_Z_mm":           wz,
             "Area_mm2":                  _r(r["area_mm2"]),
             "Equivalent_Diameter_mm":    _r(r["eq_diameter_mm"]),
+            # end points of the measured diameters, slice pixel coordinates (x = col, y = row);
+            # A-B = longest diameter, C-D = perpendicular diameter. Used by the report.
+            **{f"{n}_{ax}_px": (round(float(r[f"pt_{n.lower()}"][j]), 3)
+                                if r[f"pt_{n.lower()}"] is not None else "")
+               for n in "ABCD" for j, ax in enumerate("xy")},
         })
     df = pd.DataFrame(rows)
     df.to_csv(output_path, index=False)

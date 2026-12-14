@@ -12,7 +12,7 @@ Input  (in the case output folder):
 Output:
     pa_partition.nii.gz            PA voxels labelled 1 = MPA, 2 = LPA, 3 = RPA
     slices_ct_<seg>.npz            (n, H, W) CT slices            seg = mpa | lpa | rpa
-    slices_mask_<seg>.npz          (n, H, W) binary lumen slices (only that segment's voxels)
+    slices_mask_<seg>.npz          (n, H, W) vessel-mask slices, linearly interpolated (only that segment's voxels)
     labels_anatomy_<seg>.npz       (n,) region label per slice (1 / 2 / 3)
     centerline_pts_<seg>.npz       (n, 3) centerline points in mm
     cross_sections_meta.json       slice size / spacing
@@ -57,7 +57,8 @@ SPACING_MM = 0.5              # finer in-plane grid: less quantisation of the co
 STABILITY_WINDOW_MM = 5.0     # a run this long must be "valid" to mark the trim boundary
 AREA_LO_FRACTION    = 0.60    # slice area vs. median of the middle third
 AREA_HI_FRACTION    = 2.50
-MAX_ELONGATION      = 1.40
+MAX_ELONGATION      = 1.40    # moment-based axis ratio (trimming only; a different, stricter
+                              # measure than diameter_measurement's Feret / equivalent <= 1.55)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -182,7 +183,7 @@ def _sample_prepped(arr, origin, spacing, inv_dir, grid_hw3, order=1, cval=0.0):
 def detect_valid_measurement_range(mask_stack: np.ndarray, step_mm: float,
                                    skip_start_mm: float = 0.0, skip_end_mm: float = 0.0):
     """
-    A slice is valid when its lumen area is within [LO, HI] x the median area of the
+    A slice is valid when its cross-section area is within [LO, HI] x the median area of the
     middle third and its shape is not too elongated. The range starts at the first run
     of valid slices from the proximal end and ends at the last run from the distal end,
     then skip_start_mm / skip_end_mm are cut off in addition.
@@ -220,16 +221,18 @@ def detect_valid_measurement_range(mask_stack: np.ndarray, step_mm: float,
     if n <= win or median_area < 10:
         return 0, n - 1, False
 
-    start = 0
-    for i in range(n - win):
+    start = None
+    for i in range(n - win + 1):                      # +1: the last window start is included
         if np.all(valid[i:i + win]):
             start = i
             break
-    end = n - 1
-    for i in range(n - 1, win - 1, -1):
+    end = None
+    for i in range(n - 1, win - 2, -1):
         if np.all(valid[i - win + 1:i + 1]):
             end = i
             break
+    if start is None or end is None:                  # no stable run at all: trimming failed
+        return 0, n - 1, False
 
     start = max(start, int(round(skip_start_mm / step_mm)))
     end   = min(end,   n - 1 - int(round(skip_end_mm / step_mm)))

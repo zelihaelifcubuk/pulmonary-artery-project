@@ -24,7 +24,7 @@ import SimpleITK as sitk
 HERE        = os.path.dirname(os.path.abspath(__file__))
 DATASET_DIR = os.path.join(HERE, "dataset")
 PA_REL      = os.path.join("heartchambers_highres", "pulmonary_artery.nii.gz")
-MIN_PA_ML   = 10.0      # smaller than this = TINY (good cases here are about 40-80 mL)
+MIN_PA_ML   = 20.0      # smaller than this = TINY; same value as create_pa_mask.py (good cases: 40-165 mL)
 
 # Field-of-view rule: the PA bifurcation lies at about the level of the carina, so the
 # carina (lower end of the trachea) must be inside the scan. Scans that start below the
