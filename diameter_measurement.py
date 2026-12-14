@@ -54,6 +54,21 @@ LANDMARK_MM = {"MPA": 15.0, "LPA": 15.0, "RPA": 15.0}
 LANDMARK_HALF_WINDOW_MM = 2.5
 LANDMARK_MIN_VALID_FRACTION = 0.6   # at least this share of the window slices must be valid
 
+# ── Reliability flags ──
+# A branch whose partition volume is far below the other branch's is probably
+# under-segmented (seen in s1365: the mask covered only a strip of a contrast-filled LPA).
+BRANCH_RATIO_RANGE = (0.4, 2.5)     # accepted LPA / RPA voxel ratio
+
+# ── Contrast status (median HU in the core of the PA mask) ──
+# In contrast scans the mask stops at the contrast edge (lumen); in non-contrast scans blood
+# and wall look alike and the mask follows the outer wall (about 3 mm larger in this cohort).
+CONTRAST_HU   = 150.0               # >= : arterial contrast
+NONCONTRAST_HU = 80.0               # <  : non-contrast; in between: weak / uncertain
+
+# Primary diameter for thresholds and reader comparison. The trunk is oval, so the longest
+# (Feret) diameter is ~3 mm above the area-equivalent one; clinicians measure closer to the latter.
+PRIMARY_MEASURE = "equivalent_mm"
+
 # ── Ascending aorta (for the PA:Ao ratio) ──
 # Measured on the AXIAL slice through the MPA landmark point, as in clinical practice.
 AORTA_MIN_AREA_MM2 = 100.0          # ignore blobs smaller than this (~11 mm diameter)
@@ -226,6 +241,50 @@ def measure_all_slices(mask_stack: np.ndarray, labels_stack: np.ndarray,
 # ══════════════════════════════════════════════════════════════════════════════
 # STEP 3b  -  Landmark diameter and ascending aorta (PA:Ao)
 # ══════════════════════════════════════════════════════════════════════════════
+def load_case_qa(output_dir: str) -> dict:
+    """qa_records/<case>_qa.json written by cross_sections.py ({} if missing)."""
+    import glob
+    files = glob.glob(os.path.join(output_dir, "qa_records", "*_qa.json"))
+    if not files:
+        return {}
+    with open(files[0]) as f:
+        return json.load(f)
+
+
+def reliability_flags(qa: dict) -> dict:
+    """{vessel: [reasons]}: trimming failed, or branch volume implausible vs the other side."""
+    flags = {v: [] for v in SEGMENTS}
+    for v, (stem, _) in SEGMENTS.items():
+        seg = qa.get("segments", {}).get(stem, {})
+        if seg and not seg.get("trim_ok", True):
+            flags[v].append("trimming failed")
+    pv = qa.get("partition_voxels", {})
+    if pv.get("lpa") and pv.get("rpa"):
+        ratio = pv["lpa"] / pv["rpa"]
+        lo, hi = BRANCH_RATIO_RANGE
+        if ratio < lo:
+            flags["LPA"].append(f"LPA/RPA volume ratio {ratio:.2f} < {lo}: possible under-segmentation")
+        elif ratio > hi:
+            flags["RPA"].append(f"LPA/RPA volume ratio {ratio:.2f} > {hi}: possible RPA under-segmentation")
+    return flags
+
+
+def contrast_status(output_dir: str) -> dict:
+    """Median HU in the PA mask core (3 voxels eroded) and a contrast class."""
+    from scipy.ndimage import binary_erosion
+    ct_p, pa_p = (os.path.join(output_dir, f) for f in ("resampled_ct.nii.gz", "pa.nii.gz"))
+    if not (os.path.isfile(ct_p) and os.path.isfile(pa_p)):
+        return {"pa_core_hu": None, "class": "unknown"}
+    ct = sitk.GetArrayFromImage(sitk.ReadImage(ct_p))   # a copy: a view of a temporary image segfaults
+    core = binary_erosion(sitk.GetArrayFromImage(sitk.ReadImage(pa_p)) > 0, iterations=3)
+    if not core.any():
+        return {"pa_core_hu": None, "class": "unknown"}
+    hu = float(np.median(ct[core]))
+    cls = ("contrast" if hu >= CONTRAST_HU else
+           "non-contrast" if hu < NONCONTRAST_HU else "weak/uncertain")
+    return {"pa_core_hu": round(hu, 1), "class": cls}
+
+
 def landmark_measurement(records: list[dict], dist_bif: np.ndarray, vessel: str) -> dict:
     """Median diameters over LANDMARK_MM[vessel] +/- LANDMARK_HALF_WINDOW_MM from the bifurcation."""
     target = LANDMARK_MM[vessel]
@@ -301,8 +360,12 @@ def ascending_aorta_at(point_mm, aorta_path: str) -> dict:
                area_mm2=round(area, 1),
                equivalent_mm=round(2.0 * np.sqrt(area / np.pi), 2),
                min_width_mm=round(_min_width_mm(pts_xy), 2))
-    if len(blobs) < 2:
-        out["note"] = "only one aortic blob on this slice: check it is the ascending aorta"
+    # n_aortic_blobs is informational only: the aorta mask may cover just a fragment of the
+    # descending aorta (< AORTA_MIN_AREA_MM2), which is harmless because the most anterior
+    # blob is the one measured. A real problem shows as an implausible size instead.
+    if not 20.0 <= out["equivalent_mm"] <= 60.0:
+        out["ok"] = False
+        out["note"] = f"implausible ascending aorta diameter {out['equivalent_mm']} mm"
     return out
 
 
@@ -384,6 +447,7 @@ def measure_diameters(output_dir: str = None, spacing_mm: float = 1.0) -> pd.Dat
         print(f"  [WARN] cross_sections_meta.json not found; using spacing_mm = {spacing_mm} mm")
 
     all_records, pts_by_vessel, summary = [], {}, {}
+    flags = reliability_flags(load_case_qa(output_dir))
     for vessel, (stem, _) in SEGMENTS.items():
         print(f"\n  [{vessel}]")
         mask, labels, pts = load_stacks(output_dir, stem)
@@ -406,9 +470,13 @@ def measure_diameters(output_dir: str = None, spacing_mm: float = 1.0) -> pd.Dat
                                "valid_slices": 0, "total_slices": len(recs)}
         if dist_bif is not None:
             lm = landmark_measurement(recs, dist_bif, vessel)
+            if lm["ok"] and flags[vessel]:
+                lm["ok"] = False
+                lm["note"] = "; ".join(flags[vessel])
             if lm["ok"]:
                 lm["point_mm"] = [round(float(c), 2) for c in pts[lm["centre_slice_index"]]]
             summary[vessel]["landmark"] = lm
+            summary[vessel]["flags"] = flags[vessel]
             print(f"  Landmark ({lm['landmark_mm_from_bifurcation']:g} mm from bifurcation): "
                   + (f"longest {lm['longest_mm']} mm, equivalent {lm['equivalent_mm']} mm"
                      if lm["ok"] else f"not measured ({lm.get('note')})"))
@@ -426,6 +494,10 @@ def measure_diameters(output_dir: str = None, spacing_mm: float = 1.0) -> pd.Dat
     else:
         print(f"\n  [WARN] PA:Ao not computed: {ao.get('note', 'MPA landmark missing')}")
     summary["ascending_aorta"] = ao
+    summary["contrast"] = contrast_status(output_dir)
+    summary["primary_measure"] = PRIMARY_MEASURE
+    print(f"  Contrast: {summary['contrast']['class']} "
+          f"(PA core {summary['contrast']['pa_core_hu']} HU) | primary measure: {PRIMARY_MEASURE}")
 
     df = export_csv(all_records, os.path.join(output_dir, "pa_diameters.csv"), pts_by_vessel)
 
@@ -433,7 +505,7 @@ def measure_diameters(output_dir: str = None, spacing_mm: float = 1.0) -> pd.Dat
     print("Summary (longest diameter)")
     print("-" * 60)
     for vessel, s in summary.items():
-        if vessel == "ascending_aorta":
+        if vessel not in SEGMENTS:
             continue
         print(f"  {vessel}: max = {s['max_diameter_mm']} mm "
               f"(slice {s['max_slice_index']}), valid {s['valid_slices']}/{s['total_slices']}")
