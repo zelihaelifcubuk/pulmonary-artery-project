@@ -37,6 +37,11 @@ from vtk.util import numpy_support
 
 MIN_BRANCH_MM   = 10.0   # an arm must be at least this long past the divergence point
 MAX_RV_GAP_MM   = 15.0   # warn if the MPA end is farther than this from the RV
+# The MAIN LPA / RPA are measured over a fixed arc length from the bifurcation.
+# Reason: the TotalSegmentator PA mask has almost no side branches (a smooth tube that runs
+# 80-130 mm into the lung), while a full-tree reference mask (PARSE) has all of them, so a
+# "first lobar branch" rule would not mean the same thing for both. A fixed length does.
+MAIN_BRANCH_LENGTH_MM = 40.0   # None = keep the whole arm
 _MIN_BRANCH_PTS = 10     # vmtk path with fewer points than this is "degenerate"
 _MAX_TARGET_GAP = 20.0   # mm; vmtk path ending farther than this from its seed is degenerate
 
@@ -568,6 +573,28 @@ def extract_centerline(input_path: str, output_dir: str = None) -> dict:
         centerlines, source_point, target_left, target_right, bifurcation_point,
         skel_trunk_pts=skel_trunk_pts, skel_left_pts=skel_left_pts, skel_right_pts=skel_right_pts)
     info["fallback_used"] = fallback
+
+    # Cut each branch at MAIN_BRANCH_LENGTH_MM of arc length from the bifurcation
+    branch_end = {}
+    for side in ("lpa", "rpa"):
+        pts = lpa_pts if side == "lpa" else rpa_pts
+        arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
+        branch_end[side] = {"arm_length_mm": round(float(arc[-1]), 1),
+                            "main_length_mm": round(float(arc[-1]), 1), "cut": False}
+        if MAIN_BRANCH_LENGTH_MM is not None and arc[-1] > MAIN_BRANCH_LENGTH_MM:
+            i_cut = int(np.searchsorted(arc, MAIN_BRANCH_LENGTH_MM))
+            branch_end[side].update(main_length_mm=round(float(arc[i_cut]), 1), cut=True)
+            print(f"  {side.upper()} cut at {MAIN_BRANCH_LENGTH_MM:g} mm from the bifurcation "
+                  f"({arc[-1]:.1f} mm arm, {len(pts)} -> {i_cut + 1} points)")
+            if side == "lpa":
+                lpa_pts = pts[:i_cut + 1]
+            else:
+                rpa_pts = pts[:i_cut + 1]
+        elif MAIN_BRANCH_LENGTH_MM is not None:
+            print(f"  [WARN] {side.upper()} arm is only {arc[-1]:.1f} mm long "
+                  f"(< {MAIN_BRANCH_LENGTH_MM} mm); kept whole.")
+    info["branch_end"] = branch_end
+    info["main_branch_length_mm"] = MAIN_BRANCH_LENGTH_MM
 
     write_polydata(points_to_polydata(mpa_pts), mpa_vtp)
     write_polydata(points_to_polydata(lpa_pts), lpa_vtp)
