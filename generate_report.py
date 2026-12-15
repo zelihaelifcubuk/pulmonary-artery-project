@@ -1064,7 +1064,8 @@ def _make_diameter_page(pdf: PdfPages, df: pd.DataFrame) -> None:
 # Page 7 — Landmark measurements, ascending aorta and PA:Ao ratio
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Published CT reference values (shown for orientation only; the pipeline gives no diagnosis)
+# Published CT reference values (shown for orientation only; the pipeline gives no diagnosis).
+# 29 mm: Truong et al. 2012 (Framingham, men); PA:Ao > 1: common CT sign (e.g. Ratanawatkul et al. 2020).
 REF_MPA_MM = 29.0
 REF_PA_AO  = 1.0
 
@@ -1385,7 +1386,8 @@ def _make_bifurcation_level_page(pdf: PdfPages, script_dir: str, mode_data: dict
              "are measured on the axial slice at the level of the PA bifurcation (Truong et al. 2012, "
              "Framingham, non-contrast: 90th percentile 28.9 mm men / 26.9 mm women, PA:Ao 0.9; "
              "Lee et al. 2015, non-contrast: widest diameter perpendicular to the long axis of the MPA, "
-             "31.3 mm men / 29.6 mm women; Kauhanen et al. 2021, contrast). Values are shown for "
+             "31.3 mm men / 29.6 mm women). With contrast, normal values are higher (Berger et al. 2022, "
+             "CT angiography: mean 32.0 mm). Values are shown for "
              "orientation only; no diagnosis is made. The perpendicular value is the median over 5 mm "
              "around the MPA centerline point nearest to the centre of the axial MPA section.")
     ax_t.text(0.0, max(y - 0.02, 0.0), textwrap.fill(notes, 175), fontsize=6.5, color=MUTED_COL,

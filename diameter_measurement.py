@@ -407,7 +407,7 @@ def _chord_mm(mask2d: np.ndarray, p_xy, u_xy, spacing: float, step: float = 0.25
 
 def bifurcation_level(output_dir: str, bif_mm, records: list, dist_bif, pts, mpa_flags) -> dict:
     """Literature-standard MPA landmark: the axial slice at the level of the PA bifurcation
-    (Truong et al. 2012, Framingham; Lee et al. 2015; Kauhanen et al. 2021).
+    (Truong et al. 2012, Framingham; Lee et al. 2015).
 
     axial : on that axial slice, the widest MPA diameter perpendicular to the long axis of the
             trunk (Lee et al. 2015): caliper lines on the PA mask, perpendicular to the MPA
