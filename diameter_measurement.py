@@ -28,7 +28,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 from matplotlib.path import Path
-from scipy.ndimage import binary_dilation
+from scipy.ndimage import binary_dilation, gaussian_filter, map_coordinates
 from scipy.spatial import ConvexHull
 from skimage.measure import find_contours, label as sk_label, regionprops
 import SimpleITK as sitk
@@ -287,10 +287,14 @@ def contrast_status(output_dir: str) -> dict:
 
 def landmark_measurement(records: list[dict], dist_bif: np.ndarray, vessel: str) -> dict:
     """Median diameters over LANDMARK_MM[vessel] +/- LANDMARK_HALF_WINDOW_MM from the bifurcation."""
-    target = LANDMARK_MM[vessel]
+    return window_measurement(records, dist_bif, LANDMARK_MM[vessel])
+
+
+def window_measurement(records: list[dict], dist_bif: np.ndarray, target: float) -> dict:
+    """Median diameters over target +/- LANDMARK_HALF_WINDOW_MM (arc length from the bifurcation)."""
     in_win = [r for r in records
               if abs(dist_bif[r["slice_index"]] - target) <= LANDMARK_HALF_WINDOW_MM]
-    out = {"landmark_mm_from_bifurcation": target, "window_slices": len(in_win),
+    out = {"landmark_mm_from_bifurcation": round(float(target), 2), "window_slices": len(in_win),
            "valid_slices": 0, "longest_mm": None, "perpendicular_mm": None,
            "equivalent_mm": None, "point_mm": None, "ok": False}
     if not in_win:
@@ -310,8 +314,9 @@ def landmark_measurement(records: list[dict], dist_bif: np.ndarray, vessel: str)
     return out
 
 
-def _min_width_mm(points_xy: np.ndarray) -> float:
-    """Smallest caliper width (minimum Feret diameter) of a 2-D point set."""
+def _min_width_mm(points_xy: np.ndarray, pixel_mm: float = 0.0) -> float:
+    """Smallest caliper width (minimum Feret diameter) of a 2-D point set.
+    For pixel centres pass pixel_mm: the width between centres misses half a pixel per side."""
     try:
         hull = points_xy[ConvexHull(points_xy).vertices]
     except Exception:
@@ -325,7 +330,7 @@ def _min_width_mm(points_xy: np.ndarray) -> float:
         normal = np.array([-e[1], e[0]]) / n
         proj = hull @ normal
         best = min(best, proj.max() - proj.min())
-    return float(best)
+    return float(best) + pixel_mm
 
 
 def ascending_aorta_at(point_mm, aorta_path: str) -> dict:
@@ -355,7 +360,12 @@ def ascending_aorta_at(point_mm, aorta_path: str) -> dict:
         out["note"] = "no aortic cross-section on this axial slice"
         return out
     y_phys, area, r = min(blobs, key=lambda b: b[0])                # most anterior = ascending
-    pts_xy = r.coords[:, ::-1].astype(float) * np.array([sx, sy])
+    # sub-pixel outline of the blob (edge at the 0.5 level), so the caliper width is not
+    # quantised to whole pixels
+    # light smoothing removes the pixel staircase that would quantise the width to whole pixels
+    blob = gaussian_filter(np.pad(lab == r.label, 3).astype(float), sigma=0.7)
+    outline = max(find_contours(blob, 0.5), key=len) - 3.0
+    pts_xy = outline[:, ::-1] * np.array([sx, sy])
     cy, cx = r.centroid
     centroid = img.TransformContinuousIndexToPhysicalPoint((cx, cy, k))    # for the report figure
     out.update(ok=True, axial_slice=k, n_aortic_blobs=len(blobs),
@@ -375,6 +385,111 @@ def ascending_aorta_at(point_mm, aorta_path: str) -> dict:
 # ══════════════════════════════════════════════════════════════════════════════
 # STEP 4  -  CSV export
 # ══════════════════════════════════════════════════════════════════════════════
+AXIAL_SEARCH_MM = 3.0        # caliper lines are tried this far along the trunk on either side
+
+
+def _chord_mm(mask2d: np.ndarray, p_xy, u_xy, spacing: float, step: float = 0.25,
+              max_mm: float = 80.0):
+    """Length (mm) of the mask run through p along direction u (both in pixel x, y), with the
+    edge at the 0.5 level of the linearly interpolated mask. Returns (length, end1, end2)."""
+    m = mask2d.astype(float)
+    def walk(sign):
+        t = 0.0
+        while t * spacing < max_mm:
+            q = p_xy + sign * (t + step) * u_xy
+            if map_coordinates(m, [[q[1]], [q[0]]], order=1, cval=0.0)[0] < 0.5:
+                return t
+            t += step
+        return t
+    a, b = walk(1), walk(-1)
+    return (a + b) * spacing, p_xy + a * u_xy, p_xy - b * u_xy
+
+
+def bifurcation_level(output_dir: str, bif_mm, records: list, dist_bif, pts, mpa_flags) -> dict:
+    """Literature-standard MPA landmark: the axial slice at the level of the PA bifurcation
+    (Truong et al. 2012, Framingham; Lee et al. 2015; Kauhanen et al. 2021).
+
+    axial : on that axial slice, the widest MPA diameter perpendicular to the long axis of the
+            trunk (Lee et al. 2015): caliper lines on the PA mask, perpendicular to the MPA
+            centerline direction projected onto the slice, within +/- AXIAL_SEARCH_MM along the
+            trunk around the centre of the MPA section. The MPA part of pa_partition.nii.gz only
+            locates the trunk; it is not measured, because near the bifurcation the partition
+            boundary can cut through the trunk. The ascending aorta is measured on the same slice.
+            This is how the published reference values were measured.
+    perp  : the same position measured perpendicular to the centerline, as in the rest of the
+            pipeline: median over +/- LANDMARK_HALF_WINDOW_MM around the MPA centerline point
+            closest to the centre of the axial MPA section.
+    """
+    out = {"ok": False, "point_mm": None if bif_mm is None else [round(float(c), 2) for c in bif_mm]}
+    part_path = os.path.join(output_dir, "pa_partition.nii.gz")
+    if bif_mm is None or not os.path.isfile(part_path):
+        out["note"] = "no bifurcation point or no pa_partition.nii.gz"
+        return out
+    img  = sitk.ReadImage(part_path)
+    part = sitk.GetArrayFromImage(img)                              # (Z, Y, X)
+    k    = int(round(img.TransformPhysicalPointToContinuousIndex([float(c) for c in bif_mm])[2]))
+    if not 0 <= k < part.shape[0]:
+        out["note"] = "bifurcation slice outside the image"
+        return out
+    sx, sy, _ = img.GetSpacing()
+    regs = [r for r in regionprops(sk_label(part[k] == 1, connectivity=2))
+            if r.area * sx * sy >= AORTA_MIN_AREA_MM2]
+    out["axial_slice"] = k
+    if not regs:
+        out["note"] = "no MPA cross-section on the bifurcation slice"
+        return out
+    r = max(regs, key=lambda q: q.area)
+    cy, cx = r.centroid
+    centre = np.array(img.TransformContinuousIndexToPhysicalPoint((cx, cy, k)))
+    axial = {"mpa_centroid_mm": [round(float(c), 2) for c in centre]}
+
+    # trunk direction from the MPA centerline around the point nearest to the section centre
+    pa_img = sitk.ReadImage(os.path.join(output_dir, "pa.nii.gz"))
+    pa_sl  = sitk.GetArrayFromImage(pa_img)[k] > 0
+    if pts is None or len(pts) < 3:
+        out["note"] = "no MPA centerline"
+        return out
+    pts = np.asarray(pts)
+    i = int(np.argmin(np.linalg.norm(pts - centre, axis=1)))
+    ia = np.array(img.TransformPhysicalPointToContinuousIndex(pts[max(i - 10, 0)].tolist()))
+    ib = np.array(img.TransformPhysicalPointToContinuousIndex(pts[min(i + 10, len(pts) - 1)].tolist()))
+    t_xy = (ib - ia)[:2]
+    if np.linalg.norm(t_xy) < 1e-6:
+        t_xy = np.array([1.0, 0.0])                 # trunk runs straight through the slice
+    t_xy = t_xy / np.linalg.norm(t_xy)
+    u_xy = np.array([-t_xy[1], t_xy[0]])
+    best = (0.0, None, None)
+    for off in np.arange(-AXIAL_SEARCH_MM, AXIAL_SEARCH_MM + 1e-6, 0.5):
+        q = np.array([cx, cy]) + (off / sx) * t_xy
+        L, e1, e2 = _chord_mm(pa_sl, q, u_xy, sx)
+        if L > best[0]:
+            best = (L, e1, e2)
+    to_mm = lambda e: [round(float(c), 2) for c in img.TransformContinuousIndexToPhysicalPoint(
+        (float(e[0]), float(e[1]), k))]
+    axial.update(mpa_diameter_mm=round(best[0], 2),
+                 caliper_ends_mm=[to_mm(best[1]), to_mm(best[2])] if best[1] is not None else None)
+
+    ao = ascending_aorta_at(bif_mm, os.path.join(output_dir, "resampled_aorta.nii.gz"))
+    axial["aorta"] = ao
+    if ao.get("ok"):
+        axial["pa_ao_ratio"] = round(axial["mpa_diameter_mm"] / ao["min_width_mm"], 3)
+    out["axial"] = axial
+
+    # perpendicular measurement at the same position
+    perp = {"ok": False}
+    if dist_bif is not None:
+        perp = window_measurement(records, dist_bif, float(dist_bif[i]))
+        if perp["ok"] and mpa_flags:
+            perp["ok"], perp["note"] = False, "; ".join(mpa_flags)
+        if perp["ok"]:
+            perp["point_mm"] = [round(float(c), 2) for c in pts[perp["centre_slice_index"]]]
+            if ao.get("ok"):
+                perp["pa_ao_ratio"] = round(perp["equivalent_mm"] / ao["equivalent_mm"], 3)
+    out["perpendicular"] = perp
+    out["ok"] = True
+    return out
+
+
 def export_csv(records: list[dict], output_path: str,
                centerline_pts_by_vessel: dict = None) -> pd.DataFrame:
     """Column names up to Perp_World_Z_mm match the aortic CSV so generate_report can read it."""
@@ -450,6 +565,7 @@ def measure_diameters(output_dir: str = None, spacing_mm: float = 1.0) -> pd.Dat
         print(f"  [WARN] cross_sections_meta.json not found; using spacing_mm = {spacing_mm} mm")
 
     all_records, pts_by_vessel, summary = [], {}, {}
+    mpa_recs, mpa_dist = [], None
     flags = reliability_flags(load_case_qa(output_dir))
     for vessel, (stem, _) in SEGMENTS.items():
         print(f"\n  [{vessel}]")
@@ -461,6 +577,8 @@ def measure_diameters(output_dir: str = None, spacing_mm: float = 1.0) -> pd.Dat
             r["vessel"] = vessel
         all_records += recs
         pts_by_vessel[vessel] = pts
+        if vessel == "MPA":
+            mpa_recs, mpa_dist = recs, dist_bif
 
         valid = [r for r in recs if not np.isnan(r["diameter_mm"])]
         if valid:
@@ -497,6 +615,26 @@ def measure_diameters(output_dir: str = None, spacing_mm: float = 1.0) -> pd.Dat
     else:
         print(f"\n  [WARN] PA:Ao not computed: {ao.get('note', 'MPA landmark missing')}")
     summary["ascending_aorta"] = ao
+
+    # Literature-standard landmark: axial level of the PA bifurcation
+    bif = None
+    try:
+        with open(os.path.join(output_dir, "pipeline_mode.json")) as f:
+            bif = json.load(f).get("centerline", {}).get("bifurcation_point_mm")
+    except (OSError, ValueError):
+        pass
+    bl = bifurcation_level(output_dir, bif, mpa_recs, mpa_dist, pts_by_vessel.get("MPA"),
+                           flags.get("MPA", []))
+    summary["bifurcation_level"] = bl
+    if bl["ok"]:
+        ax, pp = bl["axial"], bl["perpendicular"]
+        print(f"  Bifurcation level (axial slice {bl['axial_slice']}): MPA axial diameter "
+              f"{ax['mpa_diameter_mm']} mm, aorta {ax['aorta'].get('min_width_mm')} mm, "
+              f"PA:Ao {ax.get('pa_ao_ratio')}")
+        print(f"    perpendicular at {pp.get('landmark_mm_from_bifurcation')} mm from bifurcation: "
+              + (f"equivalent {pp['equivalent_mm']} mm" if pp.get("ok") else f"not measured ({pp.get('note')})"))
+    else:
+        print(f"  [WARN] bifurcation-level landmark not measured: {bl.get('note')}")
     summary["contrast"] = contrast_status(output_dir)
     summary["primary_measure"] = PRIMARY_MEASURE
     print(f"  Contrast: {summary['contrast']['class']} "

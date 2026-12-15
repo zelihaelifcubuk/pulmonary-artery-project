@@ -69,6 +69,17 @@ def collect():
         row["Ao_eq_mm"] = ao.get("equivalent_mm", "") if ao.get("ok") else ""
         row["PA_Ao"]    = ao.get("pa_ao_ratio", "") if ao.get("ok") else ""
         row["Ao_flag"]  = "" if ao.get("ok") else ao.get("note", "not measured")
+        # literature-standard landmark: axial level of the PA bifurcation
+        bl = ds.get("bifurcation_level", {}) if ds.get("bifurcation_level", {}).get("ok") else {}
+        ax, pp = bl.get("axial", {}), bl.get("perpendicular", {})
+        bao = ax.get("aorta", {})
+        row["MPA_bif_axial_mm"] = ax.get("mpa_diameter_mm", "")
+        row["Ao_bif_axial_mm"]  = bao.get("min_width_mm", "") if bao.get("ok") else ""
+        row["PA_Ao_bif_axial"]  = ax.get("pa_ao_ratio", "")
+        row["MPA_bif_perp_eq_mm"] = pp.get("equivalent_mm", "") if pp.get("ok") else ""
+        row["bif_perp_dist_mm"]   = pp.get("landmark_mm_from_bifurcation", "") if pp.get("ok") else ""
+        row["PA_Ao_bif_perp"]     = pp.get("pa_ao_ratio", "") if pp.get("ok") else ""
+        row["bif_flag"] = "" if bl else ds.get("bifurcation_level", {}).get("note", "not measured")
         row["usable_MPA_PAAo"] = bool(row["MPA_eq_mm"] != "" and row["PA_Ao"] != ""
                                       and row["sides_unambiguous"] is True)
         rows.append(row)
@@ -89,6 +100,10 @@ def report(rows, title):
     for key in ("MPA_eq_mm", "MPA_long_mm", "MPA_max_mm", "LPA_eq_mm", "RPA_eq_mm",
                 "Ao_eq_mm", "PA_Ao"):
         print(f"  {key:12s} {_stats(r[key] for r in rows)}")
+    print("  At the level of the PA bifurcation (literature landmark):")
+    for key in ("MPA_bif_axial_mm", "Ao_bif_axial_mm", "PA_Ao_bif_axial",
+                "MPA_bif_perp_eq_mm", "bif_perp_dist_mm", "PA_Ao_bif_perp"):
+        print(f"    {key:19s} {_stats(r[key] for r in rows)}")
     eq = [float(r["MPA_eq_mm"]) for r in rows if r["MPA_eq_mm"] != ""]
     ra = [float(r["PA_Ao"]) for r in rows if r["PA_Ao"] != ""]
     if eq:

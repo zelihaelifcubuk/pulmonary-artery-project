@@ -16,6 +16,9 @@ Report pages
   6. Diameter Measurement   — profile plot + per-segment summary table
   7. Landmark Diameters     — landmark cross-sections, ascending aorta, PA:Ao, contrast class,
                               comparison with published reference values (no diagnosis)
+  8. Bifurcation Level       — literature-standard MPA landmark: axial caliper at the level of
+                              the PA bifurcation, aorta on the same slice, and the perpendicular
+                              measurement at the same position
 
 Dependencies: matplotlib, numpy, pandas, SimpleITK, vtk, scikit-image
 """
@@ -1077,11 +1080,11 @@ def _num(v):
 _LBL_BOX = dict(facecolor="black", alpha=0.6, edgecolor="none", pad=1.5)
 
 
-def _landmark_panel(fig, rect, vessel, color, lm, stacks, df_num):
+def _landmark_panel(fig, rect, vessel, color, lm, stacks, df_num, title=None):
     """Cross-section at the centre of the landmark window, with the lines measured on it."""
     ax = fig.add_axes(rect, facecolor="black")
-    ax.set_title(f"{vessel} landmark\n{lm.get('landmark_mm_from_bifurcation', 15):g} mm "
-                 f"{'proximal' if vessel == 'MPA' else 'distal'} to the bifurcation",
+    ax.set_title(title or (f"{vessel} landmark\n{lm.get('landmark_mm_from_bifurcation', 15):g} mm "
+                 f"{'proximal' if vessel == 'MPA' else 'distal'} to the bifurcation"),
                  color=color, fontsize=7.5, fontweight="bold", pad=3)
     ax.axis("off")
     k = lm.get("centre_slice_index")
@@ -1276,6 +1279,122 @@ def _make_landmark_page(pdf: PdfPages, script_dir: str, mode_data: dict,
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Page 8 — Literature-standard landmark: axial level of the PA bifurcation
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _bif_axial_panel(fig, rect, script_dir, bl):
+    """Axial slice at the bifurcation level: PA outline, caliper across the trunk, aorta."""
+    ax = fig.add_axes(rect, facecolor="black"); ax.axis("off")
+    k = bl.get("axial_slice"); a = bl.get("axial", {})
+    ct_path = os.path.join(script_dir, "resampled_ct.nii.gz")
+    if k is None or not os.path.isfile(ct_path):
+        ax.text(0.5, 0.5, "No axial slice", ha="center", va="center", color=MUTED_COL,
+                transform=ax.transAxes)
+        return
+    img = sitk.ReadImage(ct_path); k = int(k)
+    ct = sitk.GetArrayFromImage(img)[k]
+    def _sl(name):
+        f = os.path.join(script_dir, name)
+        return sitk.GetArrayFromImage(sitk.ReadImage(f))[k] > 0 if os.path.isfile(f) else None
+    pa, aorta = _sl("pa.nii.gz"), _sl("resampled_aorta.nii.gz")
+    d = np.array(img.GetDirection()).reshape(3, 3); fx, fy = d[0, 0] < 0, d[1, 1] < 0
+    flip = lambda m: None if m is None else m[::-1 if fy else 1, ::-1 if fx else 1]
+    ny, nx = ct.shape
+    def disp(pt):
+        i, j, _ = img.TransformPhysicalPointToContinuousIndex([float(c) for c in pt])
+        return (nx - 1 - i if fx else i), (ny - 1 - j if fy else j)
+    ax.imshow(_ct_window(flip(ct)), cmap="gray", aspect="equal", origin="upper")
+    if _HAS_SKIMAGE:
+        for m, col in ((flip(pa), "#e8194b"), (flip(aorta), "#f0a500")):
+            if m is not None and m.any():
+                for c in find_contours(m.astype(float), 0.5):
+                    ax.plot(c[:, 1], c[:, 0], color=col, linewidth=0.9)
+    ends = a.get("caliper_ends_mm")
+    if ends:
+        (x1, y1), (x2, y2) = disp(ends[0]), disp(ends[1])
+        ax.plot([x1, x2], [y1, y2], color=MAX_DIAM_COLOR, linewidth=1.8)
+        ax.text(x2, y2, f" {a['mpa_diameter_mm']:.1f} mm", color=MAX_DIAM_COLOR, fontsize=8,
+                fontweight="bold", va="center", bbox=_LBL_BOX)
+    ao = a.get("aorta", {})
+    if ao.get("centroid_mm"):
+        x, y = disp(ao["centroid_mm"])
+        ax.text(x, y, f"Ao\n{ao['min_width_mm']:.1f} mm", color="#f0a500", fontsize=7.5,
+                fontweight="bold", ha="center", va="center", bbox=_LBL_BOX)
+    c0 = a.get("mpa_centroid_mm")
+    if c0:
+        cx, cy = disp(c0); half = 55.0 / img.GetSpacing()[0]
+        ax.set_xlim(cx - half, cx + half); ax.set_ylim(cy + half, cy - half)
+    ax.set_title(f"Axial slice {k} at the level of the PA bifurcation\n"
+                 "MPA caliper perpendicular to the trunk axis (magenta)",
+                 color=TEXT_COL, fontsize=8, fontweight="bold", pad=3)
+    ax.text(0.02, 0.02, "R", color="#ffffff", fontsize=8, transform=ax.transAxes)
+    ax.text(0.94, 0.02, "L", color="#ffffff", fontsize=8, transform=ax.transAxes)
+
+
+def _make_bifurcation_level_page(pdf: PdfPages, script_dir: str, mode_data: dict,
+                                 df: pd.DataFrame) -> None:
+    fig = _dark_fig(11, 8.5)
+    _page_header(fig, "Step 5 · MPA at the Level of the PA Bifurcation  (literature-standard landmark)")
+    bl = mode_data.get("diameter_summary", {}).get("bifurcation_level", {})
+    if not bl or df.empty:
+        fig.text(0.5, 0.5, "No bifurcation-level data in pipeline_mode.json "
+                 "(re-run diameter_measurement.py)", ha="center", color="red", fontsize=12)
+        pdf.savefig(fig, bbox_inches="tight"); plt.close(fig); return
+    if not bl.get("ok"):
+        fig.text(0.5, 0.5, f"Bifurcation-level landmark not measured: {bl.get('note', '')}",
+                 ha="center", color="red", fontsize=11)
+        pdf.savefig(fig, bbox_inches="tight"); plt.close(fig); return
+
+    _bif_axial_panel(fig, [0.04, 0.42, 0.44, 0.48], script_dir, bl)
+
+    df_num = df.copy()
+    df_num["Slice_Index"] = pd.to_numeric(df_num["Slice_Index"], errors="coerce")
+    stacks = {}
+    ct_ = _load_npz(script_dir, "slices_ct_mpa.npz"); mk_ = _load_npz(script_dir, "slices_mask_mpa.npz")
+    if ct_ is not None and mk_ is not None:
+        stacks["MPA"] = (ct_, mk_)
+    pp = bl.get("perpendicular", {})
+    _landmark_panel(fig, [0.56, 0.45, 0.38, 0.42], "MPA", REGION_COLORS[0], pp, stacks, df_num,
+                    title=f"Same position, perpendicular to the centerline\n"
+                          f"{pp.get('landmark_mm_from_bifurcation', 0):.1f} mm proximal to the bifurcation")
+
+    a = bl.get("axial", {}); ao = a.get("aorta", {})
+    f = lambda v, nd=1: "—" if _num(v) is None else f"{float(v):.{nd}f}"
+    ax_t = fig.add_axes([0.04, 0.03, 0.92, 0.36]); ax_t.axis("off")
+    rows = [
+        ("Axial (as in the reference studies)", ""),
+        ("   MPA diameter perpendicular to the trunk axis", f"{f(a.get('mpa_diameter_mm'))} mm"),
+        ("   Ascending aorta, same slice (minimum width)", f"{f(ao.get('min_width_mm'))} mm"
+            if ao.get("ok") else f"not measured ({ao.get('note', '')})"),
+        ("   PA:Ao (axial)", f(a.get("pa_ao_ratio"), 2)),
+        ("Perpendicular to the centerline (pipeline method)", ""),
+        ("   MPA equivalent / longest / perpendicular diameter",
+            (f"{f(pp.get('equivalent_mm'))} / {f(pp.get('longest_mm'))} / {f(pp.get('perpendicular_mm'))} mm"
+             if pp.get("ok") else f"not reported ({pp.get('note', '')})")),
+        ("   PA:Ao (MPA equivalent / aorta equivalent)", f(pp.get("pa_ao_ratio"), 2)),
+    ]
+    y = 0.97
+    for lab, val in rows:
+        bold = val == ""
+        ax_t.text(0.0, y, lab, fontsize=8, va="top", transform=ax_t.transAxes,
+                  color=TEXT_COL if bold else MUTED_COL, fontweight="bold" if bold else "normal")
+        ax_t.text(0.42, y, val, fontsize=8, va="top", color=TEXT_COL, fontweight="bold",
+                  transform=ax_t.transAxes)
+        y -= 0.085
+    notes = ("Landmark definition from the CT reference literature: the main PA and the ascending aorta "
+             "are measured on the axial slice at the level of the PA bifurcation (Truong et al. 2012, "
+             "Framingham, non-contrast: 90th percentile 28.9 mm men / 26.9 mm women, PA:Ao 0.9; "
+             "Lee et al. 2015, non-contrast: widest diameter perpendicular to the long axis of the MPA, "
+             "31.3 mm men / 29.6 mm women; Kauhanen et al. 2021, contrast). Values are shown for "
+             "orientation only; no diagnosis is made. The perpendicular value is the median over 5 mm "
+             "around the MPA centerline point nearest to the centre of the axial MPA section.")
+    ax_t.text(0.0, max(y - 0.02, 0.0), textwrap.fill(notes, 175), fontsize=6.5, color=MUTED_COL,
+              va="top", transform=ax_t.transAxes)
+    pdf.savefig(fig, bbox_inches="tight")
+    plt.close(fig)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Main entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1304,26 +1423,29 @@ def generate_report(script_dir: str = None, case_id: str = None) -> str:
     print(f"[REPORT] CSV rows : {len(df)}")
 
     with PdfPages(report_path) as pdf:
-        print("[REPORT]  1/7  Title & overview")
+        print("[REPORT]  1/8  Title & overview")
         _make_title_page(pdf, case_id, mode_data, script_dir)
 
-        print("[REPORT]  2/7  CT & Mask Resampling")
+        print("[REPORT]  2/8  CT & Mask Resampling")
         _make_resampling_page(pdf, script_dir)
 
-        print("[REPORT]  3/7  PA Mask Extraction  (3-D render)")
+        print("[REPORT]  3/8  PA Mask Extraction  (3-D render)")
         _make_extractor_page(pdf, script_dir, mode_data)
 
-        print("[REPORT]  4/7  Centerline Extraction  (3-D render)")
+        print("[REPORT]  4/8  Centerline Extraction  (3-D render)")
         _make_centerline_page(pdf, script_dir, mode_data)
 
-        print("[REPORT]  5/7  Cross-Section Panels")
+        print("[REPORT]  5/8  Cross-Section Panels")
         _make_crosssections_page(pdf, script_dir, df)
 
-        print("[REPORT]  6/7  Diameter Profile & Summary Table")
+        print("[REPORT]  6/8  Diameter Profile & Summary Table")
         _make_diameter_page(pdf, df)
 
-        print("[REPORT]  7/7  Landmark Diameters & PA:Ao")
+        print("[REPORT]  7/8  Landmark Diameters & PA:Ao")
         _make_landmark_page(pdf, script_dir, mode_data, df)
+
+        print("[REPORT]  8/8  MPA at the Bifurcation Level (literature landmark)")
+        _make_bifurcation_level_page(pdf, script_dir, mode_data, df)
 
     print(f"[REPORT] Saved → {report_path}")
     return report_path
