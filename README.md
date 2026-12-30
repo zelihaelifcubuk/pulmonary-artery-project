@@ -104,6 +104,10 @@ Each case gets its own folder, `outputs/<case>/`. The main files are:
 - Results depend on the quality of the automatic segmentation.
 - In non-contrast scans the mask tends to follow the outer vessel wall, so diameters are not directly comparable with contrast scans.
 
+## License
+
+The code in this repository is released under the [MIT License](LICENSE). This does not cover TotalSegmentator, its model weights or the CT datasets, which have their own licences.
+
 ## Author
 
 Zeliha Elif Çubuk
