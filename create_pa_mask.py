@@ -35,7 +35,8 @@ import SimpleITK as sitk
 from totalsegmentator.python_api import totalsegmentator
 
 # ── Settings ───────────────────────────────────────────────────────────────
-DEFAULT_DATASET_DIR = Path("/Users/elif/Desktop/pulmonary_artery/dataset")
+# Dataset folder: "dataset" next to this script. Change it here, or pass /path/to/dataset.
+DEFAULT_DATASET_DIR = Path(__file__).resolve().parent / "dataset"
 TASK           = "heartchambers_highres"
 PRIMARY_DEVICE = "mps"
 RETRY_DEVICE   = "cpu"        # used when the first attempt fails; "none" disables the retry
